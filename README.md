@@ -41,7 +41,8 @@ That looks like an oversight, and here all six are 320 MHz.
 
 ## Install (on the Jetson)
 
-Prebuilt packages are in `out/l4t-<version>/` after a build. Pick the one matching
+Download the package from [Releases](https://github.com/UnknownCrafts/arducam-v3link-jp72/releases)
+(or build it, see below; output lands in `out/l4t-<version>/`). Pick the one matching
 `dpkg-query -W nvidia-l4t-kernel`. The package depends on that exact kernel version, so apt
 refuses a mismatch.
 
