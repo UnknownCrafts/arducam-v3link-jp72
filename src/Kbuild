@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# External-module Kbuild for the patched nv_imx477 driver.
+# NV_CONFTEST_OUT and NV_OOT_HEADERS are passed in by ../Makefile.
+
+obj-m := nv_imx477.o
+
+# Same flags nvidia-oot applies (nvidia-oot/Makefile, configs/Makefile.config.noble).
+ccflags-y += -I$(NV_CONFTEST_OUT)
+ccflags-y += -I$(NV_OOT_HEADERS)/include
+ccflags-y += -Werror
+ccflags-y += -Wmissing-prototypes
+ccflags-y += -Werror=declaration-after-statement
+
+# Jetson Linux 39.2.0/39.2.1 OOT headers still use the legacy reset GPIO number
+# in struct camera_common_power_rail; 39.2.2 switched to a gpio_desc.
+ifeq ($(shell grep -qs 'reset_gpiod' $(NV_OOT_HEADERS)/include/media/camera_common.h || echo legacy),legacy)
+ccflags-y += -DNV_IMX477_LEGACY_RESET_GPIO
+endif

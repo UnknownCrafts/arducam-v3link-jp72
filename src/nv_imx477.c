@@ -24,6 +24,69 @@
 
 #include "imx477_mode_tbls.h"
 
+/*
+ * Jetson Linux 39.2.2 moved camera_common's reset line from a legacy GPIO
+ * number (reset_gpio) to a descriptor (reset_gpiod). Kbuild defines
+ * NV_IMX477_LEGACY_RESET_GPIO when building against 39.2.0/39.2.1 headers;
+ * both variants match NVIDIA's own nv_imx477.c for that release.
+ */
+#ifdef NV_IMX477_LEGACY_RESET_GPIO
+#include <linux/gpio.h>
+#include <linux/of_gpio.h>
+
+static bool imx477_has_reset(struct camera_common_power_rail *pw)
+{
+	return pw->reset_gpio;
+}
+
+static void imx477_reset_set(struct camera_common_power_rail *pw, int val)
+{
+	if (gpiod_cansleep(gpio_to_desc(pw->reset_gpio)))
+		gpio_set_value_cansleep(pw->reset_gpio, val);
+	else
+		gpio_set_value(pw->reset_gpio, val);
+}
+
+static int imx477_reset_get(struct device *dev,
+			    struct camera_common_pdata *pdata,
+			    struct camera_common_power_rail *pw)
+{
+	pw->reset_gpio = pdata->reset_gpio;
+	return gpio_request(pw->reset_gpio, "cam_reset_gpio");
+}
+
+static void imx477_reset_put(struct camera_common_power_rail *pw)
+{
+	gpio_free(pw->reset_gpio);
+}
+#else
+static bool imx477_has_reset(struct camera_common_power_rail *pw)
+{
+	return pw->reset_gpiod;
+}
+
+static void imx477_reset_set(struct camera_common_power_rail *pw, int val)
+{
+	if (gpiod_cansleep(pw->reset_gpiod))
+		gpiod_set_value_cansleep(pw->reset_gpiod, val);
+	else
+		gpiod_set_value(pw->reset_gpiod, val);
+}
+
+static int imx477_reset_get(struct device *dev,
+			    struct camera_common_pdata *pdata,
+			    struct camera_common_power_rail *pw)
+{
+	pw->reset_gpiod = gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	return PTR_ERR_OR_ZERO(pw->reset_gpiod);
+}
+
+static void imx477_reset_put(struct camera_common_power_rail *pw)
+{
+	gpiod_put(pw->reset_gpiod);
+}
+#endif
+
 #define IMX477_SENSOR_INTERNAL_CLK_FREQ   840000000
 
 static const struct of_device_id imx477_of_match[] = {
@@ -340,12 +403,8 @@ static int imx477_power_on(struct camera_common_data *s_data)
 		return err;
 	}
 
-	if (pw->reset_gpiod) {
-		if (gpiod_cansleep(pw->reset_gpiod))
-			gpiod_set_value_cansleep(pw->reset_gpiod, 0);
-		else
-			gpiod_set_value(pw->reset_gpiod, 0);
-	}
+	if (imx477_has_reset(pw))
+		imx477_reset_set(pw, 0);
 
 	if (unlikely(!(pw->avdd || pw->iovdd || pw->dvdd)))
 		goto skip_power_seqn;
@@ -373,12 +432,8 @@ static int imx477_power_on(struct camera_common_data *s_data)
 	usleep_range(10, 20);
 
 skip_power_seqn:
-	if (pw->reset_gpiod) {
-		if (gpiod_cansleep(pw->reset_gpiod))
-			gpiod_set_value_cansleep(pw->reset_gpiod, 1);
-		else
-			gpiod_set_value(pw->reset_gpiod, 1);
-	}
+	if (imx477_has_reset(pw))
+		imx477_reset_set(pw, 1);
 
 	/* Need to wait for t4 + t5 + t9 + t10 time as per the data sheet */
 	/* t4 - 200us, t5 - 21.2ms, t9 - 1.2ms t10 - 270 ms */
@@ -416,12 +471,8 @@ static int imx477_power_off(struct camera_common_data *s_data)
 			return err;
 		}
 	} else {
-		if (pw->reset_gpiod) {
-			if (gpiod_cansleep(pw->reset_gpiod))
-				gpiod_set_value_cansleep(pw->reset_gpiod, 0);
-			else
-				gpiod_set_value(pw->reset_gpiod, 0);
-		}
+		if (imx477_has_reset(pw))
+			imx477_reset_set(pw, 0);
 
 		usleep_range(10, 10);
 
@@ -459,8 +510,8 @@ static int imx477_power_put(struct tegracam_device *tc_dev)
 	pw->avdd = NULL;
 	pw->iovdd = NULL;
 
-	if (likely(pw->reset_gpiod))
-		gpiod_put(pw->reset_gpiod);
+	if (likely(imx477_has_reset(pw)))
+		imx477_reset_put(pw);
 
 	return 0;
 }
@@ -519,9 +570,8 @@ static int imx477_power_get(struct tegracam_device *tc_dev)
 	}
 
 	/* Reset or ENABLE GPIO */
-	pw->reset_gpiod = gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-	if (IS_ERR(pw->reset_gpiod)) {
-		err = PTR_ERR(pw->reset_gpiod);
+	err = imx477_reset_get(dev, pdata, pw);
+	if (err < 0) {
 		dev_err(dev, "%s: unable to request reset_gpio (%d)\n",
 			__func__, err);
 		goto done;
@@ -541,6 +591,10 @@ static struct camera_common_pdata *imx477_parse_dt(struct tegracam_device
 	struct camera_common_pdata *board_priv_pdata;
 	const struct of_device_id *match;
 	int err = 0;
+#ifdef NV_IMX477_LEGACY_RESET_GPIO
+	struct camera_common_pdata *ret = NULL;
+	int gpio;
+#endif
 
 	if (!np)
 		return NULL;
@@ -555,6 +609,18 @@ static struct camera_common_pdata *imx477_parse_dt(struct tegracam_device
 					sizeof(*board_priv_pdata), GFP_KERNEL);
 	if (!board_priv_pdata)
 		return NULL;
+
+#ifdef NV_IMX477_LEGACY_RESET_GPIO
+	gpio = of_get_named_gpio(np, "reset-gpios", 0);
+	if (gpio < 0) {
+		if (gpio == -EPROBE_DEFER)
+			ret = ERR_PTR(-EPROBE_DEFER);
+		dev_err(dev, "reset-gpios not found\n");
+		devm_kfree(dev, board_priv_pdata);
+		return ret;
+	}
+	board_priv_pdata->reset_gpio = (unsigned int)gpio;
+#endif
 
 	err = of_property_read_string(np, "mclk", &board_priv_pdata->mclk_name);
 	if (err)
@@ -584,7 +650,6 @@ static int imx477_set_mode(struct tegracam_device *tc_dev)
 	int err = 0;
 	const char *config;
 	struct device_node *mode;
-	uint offset = ARRAY_SIZE(imx477_frmfmt);
 
 	dev_dbg(tc_dev->dev, "%s:\n", __func__);
 	mode = of_get_child_by_name(tc_dev->dev->of_node, "mode0");
@@ -602,11 +667,27 @@ static int imx477_set_mode(struct tegracam_device *tc_dev)
 		return err;
 
 	mode_index = s_data->mode;
-	if (priv->config == FOUR_LANE_CONFIG)
-		err = imx477_write_table(priv, mode_table[mode_index + offset]);
-	else
-		err = imx477_write_table(priv, mode_table[mode_index]);
+	/*
+	 * Map 2-lane modes to their 4-lane register tables explicitly; the
+	 * frmfmt array also carries modes that have no 4-lane table, so an
+	 * ARRAY_SIZE(imx477_frmfmt) offset no longer works.
+	 */
+	if (priv->config == FOUR_LANE_CONFIG) {
+		switch (mode_index) {
+		case IMX477_MODE_3840x2160_30FPS:
+			mode_index = IMX477_MODE_3840x2160_30FPS_4LANE;
+			break;
+		case IMX477_MODE_1920x1080_60FPS:
+			mode_index = IMX477_MODE_1920x1080_60FPS_4LANE;
+			break;
+		default:
+			dev_err(tc_dev->dev, "mode %u not supported in 4-lane config\n",
+				mode_index);
+			return -EINVAL;
+		}
+	}
 
+	err = imx477_write_table(priv, mode_table[mode_index]);
 	if (err)
 		return err;
 
@@ -749,6 +830,15 @@ static int imx477_probe(struct i2c_client *client,
 	priv->subdev = &tc_dev->s_data->subdev;
 	tegracam_set_privdata(tc_dev, (void *)priv);
 
+	/*
+	 * camera_common indexes the device-tree modes (sensor_modes[]) with the
+	 * frmfmt index, so never expose more frmfmt entries than the device
+	 * tree defines. Stock NVIDIA overlays describe 2 modes and keep working;
+	 * the V3Link overlay adds mode2 to enable 4032x3040.
+	 */
+	if ((u32)priv->s_data->numfmts > priv->s_data->sensor_props.num_modes)
+		priv->s_data->numfmts = (int)priv->s_data->sensor_props.num_modes;
+
 	err = imx477_board_setup(priv);
 	if (err) {
 		dev_err(dev, "board setup failed\n");
@@ -816,3 +906,4 @@ module_i2c_driver(imx477_i2c_driver);
 MODULE_DESCRIPTION("Media Controller driver for Sony IMX477");
 MODULE_AUTHOR("RidgeRun");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION("39.2-v3link.1");
