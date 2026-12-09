@@ -71,9 +71,15 @@ gst-launch-1.0 nvarguscamerasrc sensor-id=1 num-buffers=60 ! \
   'video/x-raw(memory:NVMM),width=1920,height=1080,framerate=60/1' ! fakesink
 ```
 
-Arducam also ships an ISP tuning file (`/var/nvidia/nvcam/settings/camera_overrides.isp`)
-in its packages. It isn't included here; without it Argus uses NVIDIA's stock IMX477 tuning.
-To use theirs, extract it from their r36.5 IMX477 `.deb` (`dpkg -x`) and copy it to that path.
+**Colour tuning:** none needed. JetPack 39.2.x ships `/var/nvidia/nvcam/settings/imx477.nito`
+(NVIDIA's IMX477 ISP tuning: AWB, colour matrix, lens shading). Argus selects it through the
+`RBPCV3` module badge, which this overlay keeps (`jakku_front_RBPCV3` / `jakku_rear_RBPCV3`).
+Don't change the badge, or Argus falls back to generic tuning.
+
+Arducam's packages also install `camera_overrides.isp`. It is deliberately not included: its header
+says it was calibrated for an OV9782 on Xavier (2022), and an overrides file applies to every
+camera on the system, on top of the `.nito`. Only try it if the colours are visibly wrong with
+NVIDIA's tuning, and delete it again if it makes things worse.
 
 ## Build
 
